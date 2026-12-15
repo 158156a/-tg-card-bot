@@ -212,7 +212,8 @@ def webhook():
 
         send(uid, "最近订单：\n" + "\n".join(map(str, rows))
              if rows else "暂无订单。")
-
+    elif text == "/admin" and is_admin(uid):
+        send(uid, "👨‍💻 管理员后台\n\n/orders 查看最近订单\n\n管理员功能正在完善中。")
     elif text == "/help":
         send(uid, "/start 查看商品\n/products 商品列表\n/help 帮助")
 
