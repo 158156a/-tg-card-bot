@@ -1,128 +1,234 @@
 import os
 import sqlite3
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler,
-    ContextTypes
-)
+import requests
+from flask import Flask, request
 
-TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
-DB = "cards.db"
+TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+ADMIN = int(os.environ["ADMIN_ID"])
+SECRET = os.environ["WEBHOOK_SECRET"]
 
-def init_db():
-    with sqlite3.connect(DB) as c:
-        c.execute("""CREATE TABLE IF NOT EXISTS cards
-        (id INTEGER PRIMARY KEY, product TEXT, code TEXT)""")
+API = f"https://api.telegram.org/bot{TOKEN}"
+app = Flask(__name__)
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = [[InlineKeyboardButton("🛒 商品列表", callback_data="products")]]
-    await update.message.reply_text(
-        "欢迎来到自动发卡商城！\n请选择下面的功能：",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+db = sqlite3.connect("bot.db", check_same_thread=False)
+db.execute("""CREATE TABLE IF NOT EXISTS products(
+id INTEGER PRIMARY KEY AUTOINCREMENT,
+name TEXT, price TEXT, description TEXT)""")
+db.execute("""CREATE TABLE IF NOT EXISTS stock(
+id INTEGER PRIMARY KEY AUTOINCREMENT,
+product_id INTEGER, code TEXT)""")
+db.execute("""CREATE TABLE IF NOT EXISTS orders(
+id INTEGER PRIMARY KEY AUTOINCREMENT,
+user_id INTEGER, product_id INTEGER, status TEXT)""")
+db.commit()
 
-async def products(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    with sqlite3.connect(DB) as c:
-        rows = c.execute(
-            "SELECT product, COUNT(*) FROM cards GROUP BY product"
+
+def send(uid, text, keyboard=None):
+    data = {"chat_id": uid, "text": text}
+    if keyboard:
+        data["reply_markup"] = {"inline_keyboard": keyboard}
+    requests.post(API + "/sendMessage", json=data, timeout=15)
+
+
+def is_admin(uid):
+    return uid == ADMIN
+
+
+def products(uid):
+    rows = db.execute("SELECT * FROM products").fetchall()
+    if not rows:
+        send(uid, "暂时没有商品。")
+        return
+
+    for p in rows:
+        count = db.execute(
+            "SELECT COUNT(*) FROM stock WHERE product_id=?",
+            (p[0],)
+        ).fetchone()[0]
+
+        text = (
+            f"商品：{p[1]}\n"
+            f"价格：{p[2]}\n"
+            f"介绍：{p[3]}\n"
+            f"库存：{count}"
+        )
+
+        if count:
+            keyboard = [[{
+                "text": "立即购买",
+                "callback_data": f"buy:{p[0]}"
+            }]]
+            send(uid, text, keyboard)
+        else:
+            send(uid, text + "\n暂时缺货")
+
+
+@app.route("/")
+def home():
+    return "Telegram Bot Running!"
+
+
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    if request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token"
+    ) != SECRET:
+        return "Forbidden", 403
+
+    update = request.json
+
+    if "callback_query" in update:
+        q = update["callback_query"]
+        uid = q["from"]["id"]
+        data = q["data"]
+
+        requests.post(API + "/answerCallbackQuery",
+                      json={"callback_query_id": q["id"]})
+
+        if data.startswith("buy:"):
+            pid = int(data.split(":")[1])
+            p = db.execute(
+                "SELECT * FROM products WHERE id=?", (pid,)
+            ).fetchone()
+
+            if not p:
+                return "OK"
+
+            count = db.execute(
+                "SELECT COUNT(*) FROM stock WHERE product_id=?",
+                (pid,)
+            ).fetchone()[0]
+
+            if count == 0:
+                send(uid, "商品已经售罄。")
+                return "OK"
+
+            db.execute(
+                "INSERT INTO orders(user_id,product_id,status) VALUES(?,?,?)",
+                (uid, pid, "pending")
+            )
+            db.commit()
+
+            oid = db.execute(
+                "SELECT last_insert_rowid()"
+            ).fetchone()[0]
+
+            send(
+                uid,
+                f"订单号：{oid}\n"
+                f"商品：{p[1]}\n"
+                f"金额：{p[2]}\n\n"
+                "请使用支付宝向卖家付款。\n"
+                "付款后等待管理员核实到账。"
+            )
+
+        return "OK"
+
+    msg = update.get("message", {})
+    if not msg:
+        return "OK"
+
+    uid = msg["from"]["id"]
+    text = msg.get("text", "").strip()
+
+    if text == "/start":
+        send(uid, "欢迎来到自动发卡商城！\n\n请选择商品：",
+             [[{"text": "商品列表", "callback_data": "unused"}]])
+        products(uid)
+
+    elif text == "/products":
+        products(uid)
+
+    elif text.startswith("/addproduct ") and is_admin(uid):
+        try:
+            name, price, desc = text[12:].split("|", 2)
+            db.execute(
+                "INSERT INTO products(name,price,description) VALUES(?,?,?)",
+                (name, price, desc)
+            )
+            db.commit()
+            send(uid, "商品添加成功！")
+        except Exception:
+            send(uid, "格式：/addproduct 商品名|价格|介绍")
+
+    elif text.startswith("/addstock ") and is_admin(uid):
+        try:
+            pid, codes = text[10:].split("|", 1)
+            for code in codes.split(","):
+                code = code.strip()
+                if code:
+                    db.execute(
+                        "INSERT INTO stock(product_id,code) VALUES(?,?)",
+                        (int(pid), code)
+                    )
+            db.commit()
+            send(uid, "卡密添加成功！")
+        except Exception:
+            send(uid, "格式：/addstock 商品ID|卡密1,卡密2")
+
+    elif text.startswith("/paid ") and is_admin(uid):
+        try:
+            oid = int(text.split()[1])
+            db.execute("BEGIN IMMEDIATE")
+
+            order = db.execute(
+                "SELECT user_id,product_id,status FROM orders WHERE id=?",
+                (oid,)
+            ).fetchone()
+
+            if not order or order[2] != "pending":
+                db.rollback()
+                send(uid, "订单不存在或已经处理。")
+                return "OK"
+
+            card = db.execute(
+                "SELECT id,code FROM stock WHERE product_id=? LIMIT 1",
+                (order[1],)
+            ).fetchone()
+
+            if not card:
+                db.rollback()
+                send(uid, "库存不足，无法发货。")
+                return "OK"
+
+            db.execute("DELETE FROM stock WHERE id=?", (card[0],))
+            db.execute(
+                "UPDATE orders SET status='paid' WHERE id=?", (oid,)
+            )
+            db.commit()
+
+            send(order[0], f"付款已确认！\n\n你的卡密：\n{card[1]}")
+            send(uid, f"订单 {oid} 已发货。")
+
+        except Exception:
+            db.rollback()
+            send(uid, "处理失败，请检查订单。")
+
+    elif text == "/orders" and is_admin(uid):
+        rows = db.execute(
+            "SELECT id,user_id,product_id,status FROM orders "
+            "ORDER BY id DESC LIMIT 20"
         ).fetchall()
 
-    if not rows:
-        await query.message.reply_text("目前暂无商品库存。")
-        return
+        send(uid, "最近订单：\n" + "\n".join(map(str, rows))
+             if rows else "暂无订单。")
 
-    keyboard = [
-        [InlineKeyboardButton(
-            f"{name}（库存：{count}）",
-            callback_data=f"buy:{name}"
-        )] for name, count in rows
-    ]
-    await query.message.reply_text(
-        "请选择商品：",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    elif text == "/help":
+        send(uid, "/start 查看商品\n/products 商品列表\n/help 帮助")
 
-async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    product = query.data.split(":", 1)[1]
+    else:
+        send(uid, "发送 /start 查看商品菜单。")
 
-    await context.bot.send_message(
-        ADMIN_ID,
-        f"📦 新订单请求\n商品：{product}\n"
-        f"买家：{query.from_user.id}\n"
-        f"用户名：@{query.from_user.username or '无'}\n\n"
-        f"核实付款后使用：\n"
-        f"/deliver {query.from_user.id} {product}"
-    )
-    await query.message.reply_text(
-        "订单已提交，请联系管理员完成付款。"
-    )
+    return "OK"
 
-async def addstock(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
-    value = " ".join(context.args)
-    if "|" not in value:
-        await update.message.reply_text(
-            "格式：/addstock 商品名称|卡密"
-        )
-        return
 
-    product, code = value.split("|", 1)
-    with sqlite3.connect(DB) as c:
-        c.execute(
-            "INSERT INTO cards(product,code) VALUES (?,?)",
-            (product.strip(), code.strip())
-        )
-    await update.message.reply_text("✅ 卡密已入库")
+url = os.environ["RENDER_EXTERNAL_URL"] + "/webhook"
 
-async def deliver(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
-    if len(context.args) < 2:
-        await update.message.reply_text(
-            "格式：/deliver 用户ID 商品名称"
-        )
-        return
-
-    user_id = int(context.args[0])
-    product = " ".join(context.args[1:])
-
-    with sqlite3.connect(DB) as c:
-        row = c.execute(
-            "SELECT id,code FROM cards WHERE product=? LIMIT 1",
-            (product,)
-        ).fetchone()
-
-        if not row:
-            await update.message.reply_text("❌ 商品库存不足")
-            return
-
-        c.execute("DELETE FROM cards WHERE id=?", (row[0],))
-
-    try:
-        await context.bot.send_message(
-            user_id, f"🎉 付款已确认！\n你的卡密：\n{row[1]}"
-        )
-        await update.message.reply_text("✅ 发货成功")
-    except Exception:
-        await update.message.reply_text(
-            "发送失败，请检查买家是否启动过机器人。"
-        )
-
-def main():
-    init_db()
-    app = Application.builder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("addstock", addstock))
-    app.add_handler(CommandHandler("deliver", deliver))
-    app.add_handler(CallbackQueryHandler(products, pattern="^products$"))
-    app.add_handler(CallbackQueryHandler(buy, pattern="^buy:"))
-    app.run_polling()
+requests.post(API + "/setWebhook", json={
+    "url": url,
+    "secret_token": SECRET
+}, timeout=20)
 
 if __name__ == "__main__":
-    main()
+    app.run(host="0.0.0.0",
+            port=int(os.environ.get("PORT", 10000)))
