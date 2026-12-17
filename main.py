@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import requests
+import hashlib
 from flask import Flask, request
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
