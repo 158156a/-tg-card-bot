@@ -1,4 +1,5 @@
 import hashlib
+import ipaddress
 import os
 import secrets
 import sqlite3
@@ -131,7 +132,28 @@ def epay_configured():
     return bool(EPAY_PID and EPAY_KEY and PUBLIC_BASE_URL)
 
 
-def create_epay_payment(out_trade_no, pay_type, product_name, amount):
+def request_client_ip():
+    """
+    Return the IP that initiated the Telegram webhook request.
+
+    Telegram does not expose the payer's own IP address to bots, but JUEA
+    requires a non-empty clientip value when creating an mapi.php order.
+    Render places the connecting address in X-Forwarded-For.
+    """
+    forwarded_for = request.headers.get("X-Forwarded-For", "")
+    candidates = [item.strip() for item in forwarded_for.split(",")]
+    candidates.append(request.remote_addr or "")
+    for candidate in candidates:
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            continue
+    return "127.0.0.1"
+
+
+def create_epay_payment(
+    out_trade_no, pay_type, product_name, amount, client_ip
+):
     params = {
         "pid": EPAY_PID,
         "type": pay_type,
@@ -140,6 +162,8 @@ def create_epay_payment(out_trade_no, pay_type, product_name, amount):
         "return_url": f"{PUBLIC_BASE_URL}/return",
         "name": product_name,
         "money": amount,
+        "clientip": client_ip,
+        "device": "mobile",
         "sign_type": "MD5",
     }
     params["sign"] = epay_sign(params)
@@ -346,7 +370,7 @@ def epay_return():
     )
 
 
-def start_payment(uid, product_id, pay_type):
+def start_payment(uid, product_id, pay_type, client_ip):
     if pay_type not in EPAY_TYPES:
         send(uid, "该支付方式暂未开通。")
         return
@@ -394,7 +418,7 @@ def start_payment(uid, product_id, pay_type):
 
     try:
         payment = create_epay_payment(
-            out_trade_no, pay_type, product[1], amount
+            out_trade_no, pay_type, product[1], amount, client_ip
         )
     except Exception as exc:
         app.logger.exception("Failed to create epay payment")
@@ -487,7 +511,9 @@ def webhook():
             parts = data.split(":")
             if len(parts) == 3:
                 try:
-                    start_payment(uid, int(parts[1]), parts[2])
+                    start_payment(
+                        uid, int(parts[1]), parts[2], request_client_ip()
+                    )
                 except ValueError:
                     pass
 
