@@ -1,6 +1,7 @@
 import hashlib
 import ipaddress
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -42,6 +43,11 @@ API = f"https://api.telegram.org/bot{TOKEN}"
 app = Flask(__name__)
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+# Tolerate values pasted from a .env snippet, e.g. a leading comment line
+# or a "DATABASE_URL=" prefix, by extracting the URL itself.
+_url_match = re.search(r"postgres(?:ql)?://\S+", DATABASE_URL)
+if _url_match:
+    DATABASE_URL = _url_match.group(0).strip("\"'")
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
 
