@@ -41,30 +41,123 @@ PUBLIC_BASE_URL = (
 API = f"https://api.telegram.org/bot{TOKEN}"
 app = Flask(__name__)
 
-db = sqlite3.connect("bot.db", check_same_thread=False)
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+
+
+class Database:
+    """
+    Small adapter so the same code can use persistent Postgres in
+    production (DATABASE_URL set, e.g. Neon) and SQLite locally.
+
+    All callers already serialize access with db_lock, so one shared
+    connection is sufficient for this bot's scale.
+    """
+
+    def __init__(self, database_url):
+        self.database_url = database_url
+        self.is_postgres = bool(database_url)
+        self.in_transaction = False
+        self.conn = self._connect()
+
+    def _connect(self):
+        if self.is_postgres:
+            import psycopg
+
+            return psycopg.connect(
+                self.database_url, connect_timeout=15, autocommit=False
+            )
+        return sqlite3.connect("bot.db", check_same_thread=False)
+
+    def _reconnect(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        self.conn = self._connect()
+        self.in_transaction = False
+
+    def execute(self, sql, params=()):
+        if self.is_postgres:
+            sql = sql.replace("?", "%s")
+            if sql.strip().upper() == "BEGIN IMMEDIATE":
+                # Serialize delivery transactions across processes too.
+                cursor = self.conn.cursor()
+                cursor.execute("BEGIN")
+                cursor.execute("SELECT pg_advisory_xact_lock(20261225)")
+                self.in_transaction = True
+                return cursor
+        try:
+            cursor = self.conn.cursor()
+            cursor.execute(sql, params)
+            return cursor
+        except Exception:
+            if self.is_postgres and not self.in_transaction:
+                # Neon scales to zero when idle and may drop the pooled
+                # connection; reconnect once and retry the statement.
+                self._reconnect()
+                cursor = self.conn.cursor()
+                cursor.execute(sql, params)
+                return cursor
+            raise
+
+    def executemany(self, sql, params):
+        if self.is_postgres:
+            sql = sql.replace("?", "%s")
+        cursor = self.conn.cursor()
+        cursor.executemany(sql, params)
+        return cursor
+
+    def commit(self):
+        self.conn.commit()
+        self.in_transaction = False
+
+    def rollback(self):
+        try:
+            self.conn.rollback()
+        finally:
+            self.in_transaction = False
+
+
+db = Database(DATABASE_URL)
 db_lock = threading.RLock()
 
 with db_lock:
+    id_type = "SERIAL PRIMARY KEY" if db.is_postgres else (
+        "INTEGER PRIMARY KEY AUTOINCREMENT"
+    )
+    user_id_type = "BIGINT" if db.is_postgres else "INTEGER"
     db.execute(
-        """CREATE TABLE IF NOT EXISTS products(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        f"""CREATE TABLE IF NOT EXISTS products(
+        id {id_type},
         name TEXT, price TEXT, description TEXT)"""
     )
     db.execute(
-        """CREATE TABLE IF NOT EXISTS stock(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        f"""CREATE TABLE IF NOT EXISTS stock(
+        id {id_type},
         product_id INTEGER, code TEXT)"""
     )
     db.execute(
-        """CREATE TABLE IF NOT EXISTS orders(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER, product_id INTEGER, status TEXT)"""
+        f"""CREATE TABLE IF NOT EXISTS orders(
+        id {id_type},
+        user_id {user_id_type}, product_id INTEGER, status TEXT)"""
     )
 
     # Add payment columns without disturbing existing orders.
-    order_columns = {
-        row[1] for row in db.execute("PRAGMA table_info(orders)").fetchall()
-    }
+    if db.is_postgres:
+        order_columns = {
+            row[0]
+            for row in db.execute(
+                """SELECT column_name FROM information_schema.columns
+                WHERE table_name='orders'"""
+            ).fetchall()
+        }
+    else:
+        order_columns = {
+            row[1]
+            for row in db.execute("PRAGMA table_info(orders)").fetchall()
+        }
     for column, definition in {
         "out_trade_no": "TEXT",
         "amount": "TEXT",
@@ -222,10 +315,13 @@ def deliver_order(order_id):
             db.execute("DELETE FROM stock WHERE id=?", (card[0],))
             db.execute(
                 """UPDATE orders
-                SET status='paid', delivered_code=?,
-                    paid_at=datetime('now')
+                SET status='paid', delivered_code=?, paid_at=?
                 WHERE id=?""",
-                (card[1], order_id),
+                (
+                    card[1],
+                    time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+                    order_id,
+                ),
             )
             db.commit()
             return "delivered", user_id, card[1]
@@ -403,10 +499,10 @@ def start_payment(uid, product_id, pay_type, client_ip):
 
         cursor = db.execute(
             """INSERT INTO orders(user_id, product_id, status, amount, pay_type)
-            VALUES(?,?,?,?,?)""",
+            VALUES(?,?,?,?,?) RETURNING id""",
             (uid, product_id, "pending", amount, pay_type),
         )
-        order_id = cursor.lastrowid
+        order_id = cursor.fetchone()[0]
         out_trade_no = (
             f"TG{int(time.time())}{order_id}{secrets.randbelow(100000):05d}"
         )
