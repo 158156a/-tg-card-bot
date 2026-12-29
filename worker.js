@@ -749,6 +749,28 @@ async function handleWebhook(ctx, request) {
     } else {
       await send(ctx, uid, "格式：/checkpay 订单号");
     }
+  } else if (text.startsWith("/checkdebug ") && isAdmin) {
+    // Admin-only: show JUEA's raw order-query response (never the key).
+    try {
+      const orderId = Number(text.split(/\s+/)[1]);
+      const rows = await ctx.sql.query(
+        "SELECT out_trade_no FROM orders WHERE id = $1",
+        [orderId]
+      );
+      if (!rows.length || !rows[0].out_trade_no) {
+        await send(ctx, uid, "订单不存在或没有商户订单号。");
+      } else {
+        const result = await queryEpayOrder(ctx, rows[0].out_trade_no);
+        delete result.key;
+        await send(
+          ctx,
+          uid,
+          "查单返回：\n" + JSON.stringify(result).slice(0, 1500)
+        );
+      }
+    } catch (err) {
+      await send(ctx, uid, `查单调试失败：${err.message}`);
+    }
   } else if (text === "/help") {
     await send(ctx, uid, "/start 查看商品\n/products 商品列表\n/help 帮助");
   } else {
