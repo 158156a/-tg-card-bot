@@ -731,7 +731,10 @@ def webhook():
     return "OK"
 
 
-if PUBLIC_BASE_URL:
+# Only point the Telegram webhook at this instance when explicitly asked.
+# The live bot runs on Cloudflare Workers; a Render restart must not steal
+# the webhook back. Set SET_WEBHOOK_ON_START=1 to re-enable.
+if PUBLIC_BASE_URL and os.environ.get("SET_WEBHOOK_ON_START") == "1":
     try:
         requests.post(
             API + "/setWebhook",

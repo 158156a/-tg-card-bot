@@ -124,7 +124,9 @@ function makeContext(env, request) {
     epayKey: String(env.EPAY_KEY || "").trim(),
     epayApiUrl: String(env.EPAY_API_URL || "https://juea.cn/mapi.php").trim(),
     epayTypes: epayTypes.length ? epayTypes : ["alipay"],
-    baseUrl: new URL(request.url).origin,
+    baseUrl: request
+      ? new URL(request.url).origin
+      : String(env.PUBLIC_BASE_URL || "").replace(/\/$/, ""),
     sql: neon(parseDatabaseUrl(env.DATABASE_URL)),
   };
 }
@@ -264,6 +266,92 @@ async function createEpayPayment(ctx, outTradeNo, payType, name, amount, clientI
   return result;
 }
 
+// Fallback when JUEA's async notify cannot reach this Worker (workers.dev
+// is often unreachable from mainland-China servers): ask JUEA directly.
+// The query is authenticated with the merchant key, and we still verify
+// out_trade_no and amount before delivering, so this is as trustworthy
+// as the signed notify.
+async function queryEpayOrder(ctx, outTradeNo) {
+  const queryUrl = ctx.epayApiUrl.replace(/mapi\.php$/, "api.php");
+  const res = await fetch(queryUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      act: "order",
+      pid: ctx.epayPid,
+      key: ctx.epayKey,
+      out_trade_no: outTradeNo,
+    }).toString(),
+  });
+  if (!res.ok) throw new Error(`查单请求失败 (${res.status})`);
+  return res.json();
+}
+
+// Returns "delivered" | "already_delivered" | "no_stock" | "unpaid" |
+// "amount_mismatch". Throws on query/network errors.
+async function checkAndDeliver(ctx, order) {
+  if (order.status === "paid") return "already_delivered";
+  if (!order.out_trade_no) return "unpaid";
+  const result = await queryEpayOrder(ctx, order.out_trade_no);
+  if (String(result.code) !== "1" || String(result.status) !== "1") {
+    return "unpaid";
+  }
+  if (String(result.out_trade_no || "") !== String(order.out_trade_no)) {
+    return "unpaid";
+  }
+  let paidAmount, expected;
+  try {
+    paidAmount = moneyStr(result.money ?? "");
+    expected = moneyStr(order.amount ?? "");
+  } catch {
+    return "amount_mismatch";
+  }
+  if (paidAmount !== expected) return "amount_mismatch";
+
+  if (result.trade_no) {
+    await ctx.sql.query("UPDATE orders SET trade_no = $1 WHERE id = $2", [
+      String(result.trade_no),
+      order.id,
+    ]);
+  }
+  const outcome = await deliverOrder(ctx, order.id);
+  if (outcome.result === "delivered") {
+    await notifyDelivery(ctx, order.id, outcome.userId, outcome.code);
+    return "delivered";
+  }
+  if (outcome.result === "already_delivered") return "already_delivered";
+  if (outcome.result === "no_stock") {
+    await ctx.sql.query(
+      "UPDATE orders SET status = 'paid_no_stock' WHERE id = $1 AND status = 'pending'",
+      [order.id]
+    );
+    await send(ctx, order.user_id, "付款已确认，但当前库存不足。管理员补货后会为你发货。");
+    await send(
+      ctx,
+      ctx.admin,
+      `订单 ${order.id} 已付款但库存不足，请补货后执行 /paid ${order.id}。`
+    );
+    return "no_stock";
+  }
+  return "unpaid";
+}
+
+async function checkPendingOrders(ctx) {
+  if (!ctx.epayPid || !ctx.epayKey) return;
+  const rows = await ctx.sql.query(
+    `SELECT id, user_id, amount, status, out_trade_no FROM orders
+     WHERE status IN ('pending', 'paid_no_stock') AND out_trade_no IS NOT NULL
+     ORDER BY id DESC LIMIT 20`
+  );
+  for (const order of rows) {
+    try {
+      await checkAndDeliver(ctx, order);
+    } catch {
+      // Leave it pending; the next run retries.
+    }
+  }
+}
+
 async function startPayment(ctx, uid, productId, payType, clientIp) {
   if (!ctx.epayTypes.includes(payType)) {
     await send(ctx, uid, "该支付方式暂未开通。");
@@ -337,10 +425,18 @@ async function startPayment(ctx, uid, productId, payType, clientIp) {
     `支付方式：${PAY_TYPE_NAMES[payType]}\n\n` +
     "请在支付页面完成付款。付款确认后，卡密会自动发送到这里。";
   const payUrl = payment.payurl || payment.pay_url;
+  const checkButton = [
+    { text: "我已付款，查单发卡", callback_data: `check:${orderId}` },
+  ];
   if (payUrl) {
-    await send(ctx, uid, text, [[{ text: "立即支付", url: String(payUrl) }]]);
+    await send(ctx, uid, text, [
+      [{ text: "立即支付", url: String(payUrl) }],
+      checkButton,
+    ]);
   } else if (payment.qrcode) {
-    await send(ctx, uid, text + `\n\n支付链接/二维码内容：\n${payment.qrcode}`);
+    await send(ctx, uid, text + `\n\n支付链接/二维码内容：\n${payment.qrcode}`, [
+      checkButton,
+    ]);
   } else {
     await send(ctx, uid, "支付平台未返回支付链接，请联系管理员。");
     await send(ctx, ctx.admin, `订单 ${orderId} 未收到 payurl 或 qrcode。`);
@@ -429,6 +525,40 @@ async function handleNotify(ctx, request) {
   return new Response("fail", { status: 409 });
 }
 
+async function handleCheckPay(ctx, uid, orderId) {
+  const rows = await ctx.sql.query(
+    "SELECT id, user_id, amount, status, out_trade_no FROM orders WHERE id = $1",
+    [orderId]
+  );
+  const order = rows[0];
+  if (!order || (Number(order.user_id) !== uid && uid !== ctx.admin)) {
+    await send(ctx, uid, "订单不存在。");
+    return;
+  }
+  if (order.status === "paid") {
+    await send(ctx, uid, "订单已发货，请查看上面的卡密消息。");
+    return;
+  }
+  let result;
+  try {
+    result = await checkAndDeliver(ctx, order);
+  } catch {
+    await send(ctx, uid, "查单失败，请稍后再试。");
+    return;
+  }
+  if (result === "unpaid") {
+    await send(
+      ctx,
+      uid,
+      "暂未查到付款成功记录。如果你已经付款，请等一分钟再点一次，或联系管理员。"
+    );
+  } else if (result === "amount_mismatch") {
+    await send(ctx, uid, "付款金额与订单不一致，请联系管理员处理。");
+    await send(ctx, ctx.admin, `订单 ${order.id} 查单金额不一致，请人工核对。`);
+  }
+  // delivered / no_stock already notified the buyer in checkAndDeliver.
+}
+
 async function handleWebhook(ctx, request) {
   if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== ctx.secret) {
     return new Response("Forbidden", { status: 403 });
@@ -485,6 +615,11 @@ async function handleWebhook(ctx, request) {
       const parts = data.split(":");
       if (parts.length === 3 && Number.isInteger(Number(parts[1]))) {
         await startPayment(ctx, uid, Number(parts[1]), parts[2], clientIp);
+      }
+    } else if (data.startsWith("check:")) {
+      const orderId = Number(data.slice(6));
+      if (Number.isInteger(orderId)) {
+        await handleCheckPay(ctx, uid, orderId);
       }
     }
     return new Response("OK");
@@ -607,6 +742,13 @@ async function handleWebhook(ctx, request) {
         "/resend 订单号 重发卡密\n" +
         "/delproduct 商品ID 删除商品及库存"
     );
+  } else if (text.startsWith("/checkpay ")) {
+    const orderId = Number(text.split(/\s+/)[1]);
+    if (Number.isInteger(orderId)) {
+      await handleCheckPay(ctx, uid, orderId);
+    } else {
+      await send(ctx, uid, "格式：/checkpay 订单号");
+    }
   } else if (text === "/help") {
     await send(ctx, uid, "/start 查看商品\n/products 商品列表\n/help 帮助");
   } else {
@@ -616,6 +758,10 @@ async function handleWebhook(ctx, request) {
 }
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(checkPendingOrders(makeContext(env, null)));
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
     const ctx = makeContext(env, request);

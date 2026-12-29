@@ -1,3 +1,8 @@
 name = "tg-card-bot"
 main = "worker.js"
 compatibility_date = "2025-01-01"
+
+# Every 2 minutes, query JUEA for pending orders and deliver paid ones.
+# This covers cases where JUEA's async notify cannot reach workers.dev.
+[triggers]
+crons = ["*/2 * * * *"]
