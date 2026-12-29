@@ -642,11 +642,15 @@ async function handleWebhook(ctx, request) {
     try {
       const [name, price, desc] = text.slice(12).split("|");
       if (!name || price === undefined || desc === undefined) throw new Error();
-      await ctx.sql.query(
-        "INSERT INTO products(name, price, description) VALUES ($1, $2, $3)",
+      const rows = await ctx.sql.query(
+        "INSERT INTO products(name, price, description) VALUES ($1, $2, $3) RETURNING id",
         [name.trim(), moneyStr(price), desc.trim()]
       );
-      await send(ctx, uid, "商品添加成功！");
+      await send(
+        ctx,
+        uid,
+        `商品添加成功！\n商品ID：${rows[0].id}\n给这个商品加卡密：/addstock ${rows[0].id}|卡密1,卡密2`
+      );
     } catch {
       await send(ctx, uid, "格式：/addproduct 商品名|价格|介绍");
     }
@@ -654,16 +658,30 @@ async function handleWebhook(ctx, request) {
     try {
       const [productId, codes] = text.slice(10).split("|");
       if (!codes) throw new Error();
-      for (const raw of codes.split(",")) {
-        const code = raw.trim();
-        if (code) {
-          await ctx.sql.query(
-            "INSERT INTO stock(product_id, code) VALUES ($1, $2)",
-            [Number(productId), code]
-          );
+      const products = await ctx.sql.query(
+        "SELECT name FROM products WHERE id = $1",
+        [Number(productId)]
+      );
+      if (!products.length) {
+        await send(ctx, uid, "商品ID不存在，先发 /admin 查看商品ID。");
+      } else {
+        let count = 0;
+        for (const raw of codes.split(",")) {
+          const code = raw.trim();
+          if (code) {
+            await ctx.sql.query(
+              "INSERT INTO stock(product_id, code) VALUES ($1, $2)",
+              [Number(productId), code]
+            );
+            count++;
+          }
         }
+        await send(
+          ctx,
+          uid,
+          `卡密添加成功！已给商品「${products[0].name}」添加 ${count} 个卡密。`
+        );
       }
-      await send(ctx, uid, "卡密添加成功！");
     } catch {
       await send(ctx, uid, "格式：/addstock 商品ID|卡密1,卡密2");
     }
@@ -735,10 +753,26 @@ async function handleWebhook(ctx, request) {
         : "暂无订单。"
     );
   } else if (text === "/admin" && isAdmin) {
+    const rows = await ctx.sql.query(
+      `SELECT p.id, p.name, p.price,
+              (SELECT COUNT(*)::int FROM stock s WHERE s.product_id = p.id) AS stock_count
+       FROM products p ORDER BY p.id`
+    );
+    const list = rows.length
+      ? rows
+          .map(
+            (p) =>
+              `ID ${p.id}：${p.name}（${p.price} 元，库存 ${p.stock_count}）`
+          )
+          .join("\n")
+      : "暂时没有商品。";
     await send(
       ctx,
       uid,
-      "👨‍💻 管理员后台\n\n" +
+      "👨‍💻 管理员后台\n\n商品列表：\n" +
+        list +
+        "\n\n/addproduct 商品名|价格|介绍 添加商品\n" +
+        "/addstock 商品ID|卡密1,卡密2 给商品加卡密\n" +
         "/orders 查看最近订单\n" +
         "/paid 订单号 手动确认并发货\n" +
         "/resend 订单号 重发卡密\n" +
