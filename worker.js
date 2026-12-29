@@ -272,17 +272,19 @@ async function createEpayPayment(ctx, outTradeNo, payType, name, amount, clientI
 // out_trade_no and amount before delivering, so this is as trustworthy
 // as the signed notify.
 async function queryEpayOrder(ctx, outTradeNo) {
-  const queryUrl = ctx.epayApiUrl.replace(/mapi\.php$/, "api.php");
-  const res = await fetch(queryUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
+  // JUEA's api.php reads parameters from the query string only
+  // (POST body returns {"code":-5,"msg":"No Act!"}). Server-side only,
+  // so the merchant key in the URL never reaches the buyer.
+  const queryUrl =
+    ctx.epayApiUrl.replace(/mapi\.php$/, "api.php") +
+    "?" +
+    new URLSearchParams({
       act: "order",
       pid: ctx.epayPid,
       key: ctx.epayKey,
       out_trade_no: outTradeNo,
-    }).toString(),
-  });
+    }).toString();
+  const res = await fetch(queryUrl);
   if (!res.ok) throw new Error(`查单请求失败 (${res.status})`);
   return res.json();
 }
