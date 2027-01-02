@@ -216,11 +216,26 @@ async function notifyDelivery(ctx, orderId, userId, code) {
   return sent;
 }
 
-async function listProducts(ctx, uid) {
+async function ensureCategorySchema(ctx) {
+  await ctx.sql.query(
+    "CREATE TABLE IF NOT EXISTS categories (id SERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL)"
+  );
+  await ctx.sql.query(
+    "ALTER TABLE products ADD COLUMN IF NOT EXISTS category_id INTEGER"
+  );
+}
+
+async function listProducts(ctx, uid, categoryId = null) {
+  await ensureCategorySchema(ctx);
   const rows = await ctx.sql.query(
     `SELECT p.id, p.name, p.price, p.description,
             (SELECT COUNT(*)::int FROM stock s WHERE s.product_id = p.id) AS stock_count
-     FROM products p ORDER BY p.id`
+     FROM products p
+     WHERE ($1::int IS NULL)
+        OR ($1 = 0 AND p.category_id IS NULL)
+        OR (p.category_id = $1)
+     ORDER BY p.id`,
+    [categoryId]
   );
   if (!rows.length) {
     await send(ctx, uid, "暂时没有商品。");
@@ -237,6 +252,39 @@ async function listProducts(ctx, uid) {
       await send(ctx, uid, text + "\n暂时缺货");
     }
   }
+}
+
+async function listCategories(ctx, uid) {
+  await ensureCategorySchema(ctx);
+  const cats = await ctx.sql.query(
+    `SELECT c.id, c.name,
+            (SELECT COUNT(*)::int FROM products p WHERE p.category_id = c.id) AS product_count
+     FROM categories c ORDER BY c.id`
+  );
+  const uncategorized = await ctx.sql.query(
+    "SELECT COUNT(*)::int AS n FROM products WHERE category_id IS NULL"
+  );
+  const total = await ctx.sql.query(
+    "SELECT COUNT(*)::int AS n FROM products"
+  );
+  if (!total[0].n) {
+    await send(ctx, uid, "暂时没有商品。");
+    return;
+  }
+  // No categories set up yet: keep the original flat product list.
+  if (!cats.length) {
+    await listProducts(ctx, uid);
+    return;
+  }
+  const keyboard = cats.map((c) => [
+    { text: `${c.name}（${c.product_count}）`, callback_data: `cat:${c.id}` },
+  ]);
+  if (uncategorized[0].n > 0) {
+    keyboard.push([
+      { text: `其他（${uncategorized[0].n}）`, callback_data: "cat:0" },
+    ]);
+  }
+  await send(ctx, uid, "请选择商品分类：", keyboard);
 }
 
 async function createEpayPayment(ctx, outTradeNo, payType, name, amount, clientIp) {
@@ -618,6 +666,11 @@ async function handleWebhook(ctx, request) {
       if (parts.length === 3 && Number.isInteger(Number(parts[1]))) {
         await startPayment(ctx, uid, Number(parts[1]), parts[2], clientIp);
       }
+    } else if (data.startsWith("cat:")) {
+      const categoryId = Number(data.slice(4));
+      if (Number.isInteger(categoryId) && categoryId >= 0) {
+        await listProducts(ctx, uid, categoryId);
+      }
     } else if (data.startsWith("check:")) {
       const orderId = Number(data.slice(6));
       if (Number.isInteger(orderId)) {
@@ -634,25 +687,139 @@ async function handleWebhook(ctx, request) {
   const isAdmin = uid === ctx.admin;
 
   if (text === "/start") {
-    await send(ctx, uid, "欢迎来到自动发卡商城！\n\n请选择商品：");
-    await listProducts(ctx, uid);
+    await send(ctx, uid, "欢迎来到自动发卡商城！");
+    await listCategories(ctx, uid);
   } else if (text === "/products") {
-    await listProducts(ctx, uid);
-  } else if (text.startsWith("/addproduct ") && isAdmin) {
+    await listCategories(ctx, uid);
+  } else if (text.startsWith("/addcategory ") && isAdmin) {
     try {
-      const [name, price, desc] = text.slice(12).split("|");
-      if (!name || price === undefined || desc === undefined) throw new Error();
+      const name = text.slice(13).trim();
+      if (!name) throw new Error();
+      await ensureCategorySchema(ctx);
       const rows = await ctx.sql.query(
-        "INSERT INTO products(name, price, description) VALUES ($1, $2, $3) RETURNING id",
-        [name.trim(), moneyStr(price), desc.trim()]
+        `INSERT INTO categories(name) VALUES ($1)
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+         RETURNING id`,
+        [name]
       );
       await send(
         ctx,
         uid,
-        `商品添加成功！\n商品ID：${rows[0].id}\n给这个商品加卡密：/addstock ${rows[0].id}|卡密1,卡密2`
+        `分类「${name}」已就绪，分类ID：${rows[0].id}\n` +
+          `在这个分类下建商品：/addproduct ${rows[0].id}|商品名|价格|介绍`
       );
     } catch {
-      await send(ctx, uid, "格式：/addproduct 商品名|价格|介绍");
+      await send(ctx, uid, "格式：/addcategory 分类名");
+    }
+  } else if (text.startsWith("/delcategory ") && isAdmin) {
+    try {
+      const categoryId = Number(text.split(/\s+/)[1]);
+      if (!Number.isInteger(categoryId)) throw new Error();
+      await ensureCategorySchema(ctx);
+      const rows = await ctx.sql.query(
+        "SELECT name FROM categories WHERE id = $1",
+        [categoryId]
+      );
+      if (!rows.length) {
+        await send(ctx, uid, "分类不存在。");
+      } else {
+        await ctx.sql.query(
+          "UPDATE products SET category_id = NULL WHERE category_id = $1",
+          [categoryId]
+        );
+        await ctx.sql.query("DELETE FROM categories WHERE id = $1", [categoryId]);
+        await send(
+          ctx,
+          uid,
+          `分类「${rows[0].name}」已删除，其中的商品已移到「其他」。`
+        );
+      }
+    } catch {
+      await send(ctx, uid, "格式：/delcategory 分类ID");
+    }
+  } else if (text.startsWith("/setcategory ") && isAdmin) {
+    try {
+      const [productIdRaw, categoryIdRaw] = text.slice(13).split("|");
+      const productId = Number(productIdRaw);
+      const categoryId = Number(categoryIdRaw);
+      if (!Number.isInteger(productId) || !Number.isInteger(categoryId) || categoryId < 0) {
+        throw new Error();
+      }
+      await ensureCategorySchema(ctx);
+      const products = await ctx.sql.query(
+        "SELECT name FROM products WHERE id = $1",
+        [productId]
+      );
+      if (!products.length) {
+        await send(ctx, uid, "商品ID不存在，先发 /admin 查看。");
+      } else if (categoryId === 0) {
+        await ctx.sql.query(
+          "UPDATE products SET category_id = NULL WHERE id = $1",
+          [productId]
+        );
+        await send(ctx, uid, `商品「${products[0].name}」已移到「其他」分类。`);
+      } else {
+        const cats = await ctx.sql.query(
+          "SELECT name FROM categories WHERE id = $1",
+          [categoryId]
+        );
+        if (!cats.length) {
+          await send(ctx, uid, "分类ID不存在，先发 /admin 查看，或用 /addcategory 新建。");
+        } else {
+          await ctx.sql.query(
+            "UPDATE products SET category_id = $1 WHERE id = $2",
+            [categoryId, productId]
+          );
+          await send(
+            ctx,
+            uid,
+            `商品「${products[0].name}」已移到分类「${cats[0].name}」。`
+          );
+        }
+      }
+    } catch {
+      await send(ctx, uid, "格式：/setcategory 商品ID|分类ID（分类ID填0表示移到其他）");
+    }
+  } else if (text.startsWith("/addproduct ") && isAdmin) {
+    try {
+      await ensureCategorySchema(ctx);
+      const parts = text.slice(12).split("|");
+      let categoryId = null;
+      let name, price, desc;
+      if (parts.length >= 4 && /^\d+$/.test(parts[0].trim())) {
+        categoryId = Number(parts[0].trim());
+        [name, price, desc] = [parts[1], parts[2], parts.slice(3).join("|")];
+      } else {
+        [name, price, desc] = [parts[0], parts[1], parts.slice(2).join("|")];
+      }
+      if (!name || price === undefined || !desc) throw new Error();
+      let categoryName = "其他";
+      if (categoryId !== null && categoryId > 0) {
+        const cats = await ctx.sql.query(
+          "SELECT name FROM categories WHERE id = $1",
+          [categoryId]
+        );
+        if (!cats.length) {
+          await send(ctx, uid, "分类ID不存在，先用 /addcategory 分类名 新建，或发 /admin 查看已有分类。");
+          return new Response("OK");
+        }
+        categoryName = cats[0].name;
+      }
+      const rows = await ctx.sql.query(
+        "INSERT INTO products(name, price, description, category_id) VALUES ($1, $2, $3, $4) RETURNING id",
+        [name.trim(), moneyStr(price), desc.trim(), categoryId || null]
+      );
+      await send(
+        ctx,
+        uid,
+        `商品添加成功！\n商品ID：${rows[0].id}（分类：${categoryName}）\n给这个商品加卡密：/addstock ${rows[0].id}|卡密1,卡密2`
+      );
+    } catch {
+      await send(
+        ctx,
+        uid,
+        "格式：/addproduct 分类ID|商品名|价格|介绍\n（不填分类ID也可以：/addproduct 商品名|价格|介绍，会归到其他）"
+      );
     }
   } else if (text.startsWith("/addstock ") && isAdmin) {
     try {
@@ -753,25 +920,38 @@ async function handleWebhook(ctx, request) {
         : "暂无订单。"
     );
   } else if (text === "/admin" && isAdmin) {
+    await ensureCategorySchema(ctx);
+    const cats = await ctx.sql.query(
+      "SELECT id, name FROM categories ORDER BY id"
+    );
+    const catList = cats.length
+      ? cats.map((c) => `分类ID ${c.id}：${c.name}`).join("\n")
+      : "暂时没有分类（用 /addcategory 分类名 新建）。";
     const rows = await ctx.sql.query(
-      `SELECT p.id, p.name, p.price,
+      `SELECT p.id, p.name, p.price, c.name AS category_name,
               (SELECT COUNT(*)::int FROM stock s WHERE s.product_id = p.id) AS stock_count
-       FROM products p ORDER BY p.id`
+       FROM products p LEFT JOIN categories c ON c.id = p.category_id
+       ORDER BY p.id`
     );
     const list = rows.length
       ? rows
           .map(
             (p) =>
-              `ID ${p.id}：${p.name}（${p.price} 元，库存 ${p.stock_count}）`
+              `ID ${p.id}：${p.name}（${p.price} 元，库存 ${p.stock_count}，分类：${p.category_name || "其他"}）`
           )
           .join("\n")
       : "暂时没有商品。";
     await send(
       ctx,
       uid,
-      "👨‍💻 管理员后台\n\n商品列表：\n" +
+      "👨‍💻 管理员后台\n\n分类列表：\n" +
+        catList +
+        "\n\n商品列表：\n" +
         list +
-        "\n\n/addproduct 商品名|价格|介绍 添加商品\n" +
+        "\n\n/addcategory 分类名 新建分类\n" +
+        "/addproduct 分类ID|商品名|价格|介绍 添加商品\n" +
+        "/setcategory 商品ID|分类ID 移动商品分类（0=其他）\n" +
+        "/delcategory 分类ID 删除分类（商品移到其他）\n" +
         "/addstock 商品ID|卡密1,卡密2 给商品加卡密\n" +
         "/orders 查看最近订单\n" +
         "/paid 订单号 手动确认并发货\n" +
